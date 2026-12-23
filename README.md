@@ -250,3 +250,128 @@ ftp 192.168.56.106
 ![ftp vulneravel](images/lab-kali-linux_22_12_2026_05_08_19_medusa-brute-force-ftp-p2.png)
 
 ![copiando arquivo](images/lab-kali-linux_22_12_2026_05_09_24_medusa-brute-force-ftp-p3.png)
+
+## Ataque de força bruta no serviço http
+
+O medusa suporta ataque de força bruta a aplicações web com formulários usando o módulo `web-form`, abaixo está a documentação (em inglês) de como usar esse módulo depois de executar o comando `medusa -M web-form -q`:
+
+![documentação módulo web-form](images/lab-kali-linux_22_12_2026_21_27_32_medusa-brute-force-web-form.png)
+
+A vm do Metasploitable2 expõe uma aplicação web chamada **DVWA**, disponível pela página index da vm (`http://192.168.56.106/`):
+
+![aplicação web dvwa](images/lab-kali-linux_22_12_2026_21_37_30_metasploitable-dvwa.png)
+
+O primeiro passo é inspecionar e entender como o formulário funciona e como é enviada a requisição.
+
+![aplicação web dvwa](images/lab-kali-linux_22_12_2026_21_39_10_metasploitable2-dvwa-inspect-request.png)
+
+Após inspecionar usando a ferramenta **Web Developer Tools** do Firefox, chegamos no comando do `medusa` para executar o ataque de força bruta na aplicação web:
+
+```bash
+medusa -h 192.168.56.106 \
+-U users.txt \
+-P passwords.txt \
+-M web-form \
+-m FORM:"dvwa/login.php" \
+-m DENY-SIGNAL:"Login failed" \
+-m FORM-DATA:"post?username=&password=&Login=Login" \
+-t 6 \
+-v 4
+```
+
+Parâmetros:
+
+- `-h 192.168.56.106`: Define o host alvo
+- `-U users.txt`: Define o uso dessa wordlist para preencher o campo usuário (username=)
+- `-P passwords.txt`: Define o uso dessa wordlist para preencher o campo senha (password=)
+- `-m FORM:"dvwa/login.php"`: O endereço do formulário
+- `-m DENY-SIGNAL:"Login failed"`: Mensagem de falha identificando quando a requisição não foi bem sucedida
+- `-m FORM-DATA:"post?username=&password=&Login=Login"`: Define método http e os parâmetros do formulário
+- `-t 6`: Quantidade de threads simultâneas executando
+- `-v 4`: Nível de verbosidade da execução do comando
+
+**Resultado da simulação**: Ataque de força bruta **não concluído**, a aplicação faz redirecionamentos, o que **não é suportado pelo módulo web-form** em sua implementação do web-form.mod versão 2.1, utilizada pelo Medusa 2.3.
+
+Após muito simular, investigar, entender o funcionamento da aplicação web **dvwa**, concluo que não é possível realizar o ataque de força bruta usando o medusa, abaixo detalho detalhes da investigação:
+
+### Comparação das requisições
+
+**Usando credenciais inválidas**, a aplicação segue o seguinte fluxo:
+
+Tentativa de login: `POST /dvwa/login.php`
+
+Aplicação rediciona
+
+```http
+HTTP/1.1 302 Found
+Location: login.php
+```
+
+Aplicação executa `GET` após redirecionamento
+
+```http
+HTTP/1.1 200 OK
+```
+
+Incluindo a mensagem de erro na página
+
+```html
+<div class="message">Login failed</div>
+```
+
+**Usando credenciais válidas**, a aplicação segue o seguinte fluxo:
+
+Tentativa de login: `POST /dvwa/login.php`
+
+Aplicação rediciona
+
+```http
+HTTP/1.1 302 Found
+Location: index.php
+```
+
+Aplicação executa `GET` após redirecionamento
+
+```http
+HTTP/1.1 200 OK
+```
+
+Incluindo a mensagem de sucesso na página
+
+```html
+<div class="message">
+  You have logged in as 'admin'
+</div>
+```
+
+Isso demonstra que temos dois indicadores distintos:
+
+| Indicador | Autenticação |
+| --------- | ------------ |
+| Location: login.php | Inválida |
+| Location: index.php | Válida |
+| Login failed no HTML final | Inválida |
+| You have logged in as 'admin' | Válida |
+
+### Limitação do código fonte do Medusa
+
+[Consultando](https://sources.debian.org/src/medusa/2.3-2/src/modsrc/web-form.c#L571) a implementação do `web-form.mod` versão 2.1, utilizada pelo Medusa 2.3.
+
+Na função `tryLogin()`, o código contém esta verificação:
+
+```c
+  pTemp = (char*)index((char *)pReceiveBuffer, ' ');
+  if ( !pTemp || strncmp(pTemp + 1, "200 OK", 6) != 0 )
+  {
+    writeError(ERR_ERROR, "The answer was NOT successfully received, understood, and accepted while trying %s %s: error code %.4s", szLogin, szPassword, pTemp);
+    (*login)->iResult = LOGIN_RESULT_UNKNOWN;
+    setPassResult(*login, szPassword);
+    return MSTATE_EXITING;
+  }
+```
+
+O comportamento é bastante restritivo: o módulo exige que a primeira linha da resposta seja 200 OK.
+
+Somente depois dessa verificação ele procura o texto configurado em DENY-SIGNAL.
+
+Ou seja, o módulo não chega a analisar o corpo HTML quando recebe 302 Found.
